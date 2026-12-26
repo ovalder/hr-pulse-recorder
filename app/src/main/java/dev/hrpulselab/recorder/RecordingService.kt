@@ -37,12 +37,15 @@ class RecordingService : Service() {
 
     private val lock = Any()
     private var mode: RecordingMode = RecordingMode.READY
+    private var sessionName: String = ""
+    private var recordEcgEnabled: Boolean = true
     private var sessionStartElapsedMs: Long? = null
     private var sessionStartWallMs: Long = System.currentTimeMillis()
     private var accumulatedSec: Double = 0.0
     private var activeSegmentStartMs: Long? = null
 
     private val samplesBySlot = ConcurrentHashMap<SlotId, MutableList<HrSample>>()
+    private val breathSamples = mutableListOf<BreathSample>()
     private val ecgSamples = ArrayList<EcgSample>(65536)
     private val markers = mutableListOf<MarkerEvent>()
     private val sensorStates = ConcurrentHashMap<SlotId, SensorUiState>()
@@ -56,7 +59,7 @@ class RecordingService : Service() {
             samplesBySlot[it] = mutableListOf()
             sensorStates[it] = SensorUiState(it)
             if (!it.isSpp) {
-                bleClients[it] = BleSensorClient(this, it, ::handleHeartRate, ::handleEcg, ::handleSensorState)
+                bleClients[it] = BleSensorClient(this, it, ::handleHeartRate, ::handleBreath, ::handleEcg, ::handleSensorState)
             }
         }
         createNotificationChannel()
@@ -136,7 +139,8 @@ class RecordingService : Service() {
         bleClients[SlotId.POLAR]?.togglePolarEcg(enable)
     }
 
-    fun startOrResumeRecording() {
+    fun startOrResumeRecording(customName: String? = null, enableEcg: Boolean? = null) {
+        var shouldEnablePolarEcg = false
         synchronized(lock) {
             if (mode == RecordingMode.RECORDING) return
             val nowMs = SystemClock.elapsedRealtime()
@@ -144,9 +148,15 @@ class RecordingService : Service() {
                 sessionStartElapsedMs = nowMs
                 sessionStartWallMs = System.currentTimeMillis()
                 accumulatedSec = 0.0
+                sessionName = customName?.trim().orEmpty()
+                recordEcgEnabled = enableEcg ?: true
+                shouldEnablePolarEcg = recordEcgEnabled
             }
             activeSegmentStartMs = nowMs
             mode = RecordingMode.RECORDING
+        }
+        if (shouldEnablePolarEcg && sensorStates[SlotId.POLAR]?.supportsEcg == true && sensorStates[SlotId.POLAR]?.ecgStreaming != true) {
+            bleClients[SlotId.POLAR]?.togglePolarEcg(true)
         }
         acquireWakeLock()
         publishSnapshot("Recording live in background (screen off OK)")
@@ -182,8 +192,10 @@ class RecordingService : Service() {
             activeSegmentStartMs = null
             accumulatedSec = 0.0
             SlotId.entries.forEach { samplesBySlot[it]?.clear() }
+            breathSamples.clear()
             ecgSamples.clear()
             markers.clear()
+            sessionName = ""
             SlotId.entries.forEach { s ->
                 val cur = sensorStates[s] ?: SensorUiState(s)
                 sensorStates[s] = cur.copy(packetCount = 0)
@@ -195,11 +207,13 @@ class RecordingService : Service() {
 
     fun saveAndStop(name: String, includeEcg: Boolean, onDone: (String) -> Unit) {
         pauseRecording()
-        val finalName = name.ifBlank {
+        val chosenName = name.ifBlank { sessionName }
+        val finalName = chosenName.ifBlank {
             "Ride ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())}"
         }
 
         val samplesCopy: Map<SlotId, List<HrSample>>
+        val breathCopy: List<BreathSample>
         val markersCopy: List<MarkerEvent>
         val ecgCopy: List<EcgSample>
         val startWall: Long
@@ -208,17 +222,18 @@ class RecordingService : Service() {
 
         synchronized(lock) {
             samplesCopy = SlotId.entries.associateWith { samplesBySlot[it]?.toList().orEmpty() }
+            breathCopy = breathSamples.toList()
             markersCopy = markers.toList()
             ecgCopy = if (includeEcg) ecgSamples.toList() else emptyList()
             startWall = sessionStartWallMs
             durSec = currentElapsedSec()
-            devCount = samplesCopy.values.count { it.isNotEmpty() }
+            devCount = samplesCopy.values.count { it.isNotEmpty() } + if (breathCopy.isNotEmpty()) 1 else 0
         }
 
         publishSnapshot("Building real-data CSV & uploading to Cloudflare…")
 
         serviceScope.launch(Dispatchers.IO) {
-            val csv = SessionExporter.buildSessionCsv(samplesCopy, markersCopy, startWall)
+            val csv = SessionExporter.buildSessionCsv(samplesCopy, breathCopy, markersCopy, startWall)
             val ecgCsv = SessionExporter.buildEcgCsv(ecgCopy)
             val localFile = SessionExporter.saveLocalBackup(this@RecordingService, finalName, csv, ecgCsv)
             val uploadRes = SessionExporter.uploadToCloudflare(finalName, durSec, devCount, csv, ecgCsv)
@@ -264,8 +279,24 @@ class RecordingService : Service() {
         }
     }
 
+    private fun handleBreath(slot: SlotId, brpm: Double, rawStretch: Double?, wallMs: Long) {
+        synchronized(lock) {
+            val cur = sensorStates[slot] ?: SensorUiState(slot)
+            val newCount = if (mode == RecordingMode.RECORDING) cur.packetCount + 1 else cur.packetCount
+            sensorStates[slot] = cur.copy(
+                latestBrpm = brpm,
+                latestRawStretch = rawStretch,
+                packetCount = newCount,
+                connected = true
+            )
+            if (mode == RecordingMode.RECORDING) {
+                breathSamples.add(BreathSample(currentElapsedSec(), wallMs, brpm, rawStretch))
+            }
+        }
+    }
+
     private fun handleEcg(slot: SlotId, batchUv: IntArray, wallMs: Long) {
-        if (mode != RecordingMode.RECORDING) return
+        if (mode != RecordingMode.RECORDING || !recordEcgEnabled) return
         val nowSec = currentElapsedSec()
         val dtSec = 1.0 / 130.0
         synchronized(lock) {
@@ -303,6 +334,8 @@ class RecordingService : Service() {
         _uiState.value = RecorderSnapshot(
             mode = mode,
             elapsedSec = currentElapsedSec(),
+            sessionName = sessionName,
+            recordEcgEnabled = recordEcgEnabled,
             ecgSampleCount = synchronized(lock) { ecgSamples.size },
             sensors = SlotId.entries.associateWith { sensorStates[it] ?: SensorUiState(it) },
             statusMessage = msg

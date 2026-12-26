@@ -1,10 +1,17 @@
 package dev.hrpulselab.recorder
 
-enum class SlotId(val key: String, val displayName: String, val colorHex: String, val isSpp: Boolean = false) {
+enum class SlotId(
+    val key: String,
+    val displayName: String,
+    val colorHex: String,
+    val isSpp: Boolean = false,
+    val isBreathSensor: Boolean = false
+) {
     POLAR("polar", "Polar H10", "#38BDF8"),
     OTOZABU("otozabu", "Otozabu R6 Pro", "#FB923C", isSpp = true),
     PIXEL("pixel", "Pixel Watch 4", "#E879F9"),
-    GARMIN("garmin", "Garmin Venu 2", "#34D399")
+    GARMIN("garmin", "Garmin Venu 2", "#34D399"),
+    PICO_BREATH("pico_breath", "Pico Plus Breath", "#FACC15", isBreathSensor = true)
 }
 
 data class HrSample(
@@ -12,6 +19,13 @@ data class HrSample(
     val wallMs: Long,
     val bpm: Int,
     val rrIntervalsMs: List<Double> = emptyList()
+)
+
+data class BreathSample(
+    val tSec: Double,
+    val wallMs: Long,
+    val brpm: Double,
+    val rawStretch: Double? = null
 )
 
 data class EcgSample(
@@ -32,6 +46,8 @@ data class SensorUiState(
     val deviceName: String? = null,
     val deviceAddress: String? = null,
     val latestBpm: Int? = null,
+    val latestBrpm: Double? = null,
+    val latestRawStretch: Double? = null,
     val latestRrMs: Double? = null,
     val batteryPct: Int? = null,
     val packetCount: Int = 0,
@@ -48,6 +64,8 @@ enum class RecordingMode {
 data class RecorderSnapshot(
     val mode: RecordingMode = RecordingMode.READY,
     val elapsedSec: Double = 0.0,
+    val sessionName: String = "",
+    val recordEcgEnabled: Boolean = true,
     val ecgSampleCount: Int = 0,
     val sensors: Map<SlotId, SensorUiState> = SlotId.entries.associateWith { SensorUiState(it) },
     val statusMessage: String = "Connect sensors, then tap Start Recording"

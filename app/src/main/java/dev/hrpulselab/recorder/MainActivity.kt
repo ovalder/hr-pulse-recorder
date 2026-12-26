@@ -83,10 +83,10 @@ class MainActivity : AppCompatActivity() {
 
         btnStartPause.setOnClickListener {
             val svc = service ?: return@setOnClickListener
-            if (svc.uiState.value.mode == RecordingMode.RECORDING) {
-                svc.pauseRecording()
-            } else {
-                svc.startOrResumeRecording()
+            when (svc.uiState.value.mode) {
+                RecordingMode.RECORDING -> svc.pauseRecording()
+                RecordingMode.PAUSED -> svc.startOrResumeRecording()
+                RecordingMode.READY -> showStartRecordingDialog()
             }
         }
 
@@ -140,7 +140,11 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.HORIZONTAL
             }
             val title = TextView(this).apply {
-                text = if (slot.isSpp) "${slot.displayName} (SPP)" else "${slot.displayName} (BLE)"
+                text = when {
+                    slot.isSpp -> "${slot.displayName} (SPP)"
+                    slot.isBreathSensor -> "${slot.displayName} (BLE NUS)"
+                    else -> "${slot.displayName} (BLE)"
+                }
                 setTextColor(Color.parseColor(slot.colorHex))
                 textSize = 16f
                 typeface = Typeface.DEFAULT_BOLD
@@ -163,7 +167,7 @@ class MainActivity : AppCompatActivity() {
                 ).apply { topMargin = dp(6); bottomMargin = dp(6) }
             }
             val bpmText = TextView(this).apply {
-                text = "-- BPM"
+                text = if (slot.isBreathSensor) "-- BRPM" else "-- BPM"
                 setTextColor(Color.parseColor("#F8FAFC"))
                 textSize = 28f
                 typeface = Typeface.DEFAULT_BOLD
@@ -262,10 +266,15 @@ class MainActivity : AppCompatActivity() {
             val refs = cardViews[slot] ?: return@forEach
             refs.statusText.text = st.status
             refs.statusText.setTextColor(Color.parseColor(if (st.connected) "#34D399" else "#94A3B8"))
-            refs.bpmText.text = st.latestBpm?.let { "$it BPM" } ?: "-- BPM"
+            refs.bpmText.text = if (slot.isBreathSensor) {
+                st.latestBrpm?.let { String.format(Locale.US, "%.1f BRPM", it) } ?: "-- BRPM"
+            } else {
+                st.latestBpm?.let { "$it BPM" } ?: "-- BPM"
+            }
             val bits = mutableListOf("${st.packetCount} pts")
             st.batteryPct?.let { bits.add("🔋$it%") }
             st.latestRrMs?.let { bits.add("RR ${it.toInt()}ms") }
+            st.latestRawStretch?.let { bits.add("raw ${it.toInt()}") }
             if (slot == SlotId.POLAR && snap.ecgSampleCount > 0) bits.add("ECG ${snap.ecgSampleCount}")
             refs.metaText.text = bits.joinToString(" · ")
             refs.btnConnect.text = if (st.connected) "Disconnect" else if (slot.isSpp) "Pick R6 Pro (Paired)" else "Connect BLE"
@@ -276,10 +285,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showStartRecordingDialog() {
+        val svc = service ?: return
+        val input = EditText(this).apply {
+            hint = "Session name (optional, e.g. Bike Ride #2)"
+            setText(svc.uiState.value.sessionName)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+        }
+        val chkEcg = CheckBox(this).apply {
+            text = "Record Polar H10 130 Hz Raw ECG"
+            isChecked = true
+            setTextColor(Color.WHITE)
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = dp(18)
+            setPadding(p, dp(8), p, dp(8))
+            addView(input)
+            addView(chkEcg)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Start Recording")
+            .setView(layout)
+            .setPositiveButton("● Start") { _, _ ->
+                svc.startOrResumeRecording(
+                    customName = input.text.toString().trim(),
+                    enableEcg = chkEcg.isChecked
+                )
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showStopSaveDialog() {
         val svc = service ?: return
         val input = EditText(this).apply {
             hint = "Ride name (e.g. Morning Bike Ride)"
+            setText(svc.uiState.value.sessionName)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
         }
@@ -351,22 +394,29 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val targetUuid = if (slot.isBreathSensor) BleSensorClient.NUS_SERVICE else BleSensorClient.HR_SERVICE
         val filter = ScanFilter.Builder()
-            .setServiceUuid(ParcelUuid(BleSensorClient.HR_SERVICE))
+            .setServiceUuid(ParcelUuid(targetUuid))
             .build()
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
 
-        scanner.startScan(listOf(filter), settings, callback)
+        // For Pico Plus Breath sensor, scan without strict filter so custom/unadvertised NUS names still appear
+        if (slot.isBreathSensor) {
+            scanner.startScan(null, settings, callback)
+        } else {
+            scanner.startScan(listOf(filter), settings, callback)
+        }
         val stopHandler = Handler(Looper.getMainLooper())
         val stopScan = {
             try { scanner.stopScan(callback) } catch (_: Exception) {}
         }
         stopHandler.postDelayed(stopScan, 12000L)
 
+        val scanTitle = if (slot.isBreathSensor) "Scanning Pico Plus Breath (BLE NUS)…" else "Scanning BLE Heart Rate (0x180D)…"
         AlertDialog.Builder(this)
-            .setTitle("Scanning BLE Heart Rate (0x180D)…")
+            .setTitle(scanTitle)
             .setAdapter(listAdapter) { _, idx ->
                 stopScan()
                 val dev = found.values.elementAtOrNull(idx)

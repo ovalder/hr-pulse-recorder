@@ -40,17 +40,19 @@ object SessionExporter {
 
     fun buildSessionCsv(
         samplesBySlot: Map<SlotId, List<HrSample>>,
+        breathSamples: List<BreathSample>,
         markers: List<MarkerEvent>,
         startWallMs: Long
     ): String {
-        val slots = SlotId.entries
+        val hrSlots = SlotId.entries.filter { !it.isBreathSensor }
         val refSlot = SlotId.POLAR
 
         val bpmBySec = mutableMapOf<SlotId, MutableMap<Int, Pair<Int, Double>>>()
         val rrBySec = mutableMapOf<SlotId, MutableMap<Int, MutableList<Double>>>()
+        val breathBySec = mutableMapOf<Int, Pair<BreathSample, Double>>()
         var maxSec = 0
 
-        for (slot in slots) {
+        for (slot in hrSlots) {
             val bMap = mutableMapOf<Int, Pair<Int, Double>>()
             val rMap = mutableMapOf<Int, MutableList<Double>>()
             for (s in samplesBySlot[slot].orEmpty()) {
@@ -69,14 +71,28 @@ object SessionExporter {
             rrBySec[slot] = rMap
         }
 
+        for (b in breathSamples) {
+            val k = b.tSec.roundToInt()
+            maxSec = max(maxSec, k)
+            val dist = abs(b.tSec - k)
+            val prev = breathBySec[k]
+            if (prev == null || dist < prev.second) {
+                breathBySec[k] = Pair(b, dist)
+            }
+        }
+
         val markerMap = markers.associate { it.tSec.roundToInt() to it.label }
         val headers = mutableListOf("elapsed_sec", "iso_timestamp", "event_marker")
-        for (s in slots) {
+        for (s in hrSlots) {
             headers.add("${s.key}_bpm")
             headers.add("${s.key}_zone")
             headers.add("${s.key}_rr_ms")
         }
-        for (s in slots) {
+        if (breathSamples.isNotEmpty()) {
+            headers.add("pico_breath_brpm")
+            headers.add("pico_breath_raw")
+        }
+        for (s in hrSlots) {
             if (s == refSlot) continue
             headers.add("${s.key}_minus_${refSlot.key}_bpm")
             headers.add("${s.key}_abs_error_bpm")
@@ -94,7 +110,7 @@ object SessionExporter {
 
         for (sec in 0..maxSec) {
             val hasMarker = markerMap.containsKey(sec)
-            val hasAnyReal = slots.any { bpmBySec[it]?.containsKey(sec) == true }
+            val hasAnyReal = hrSlots.any { bpmBySec[it]?.containsKey(sec) == true } || breathBySec.containsKey(sec)
             if (!hasAnyReal && !hasMarker) continue
 
             val row = mutableListOf<String>()
@@ -103,7 +119,7 @@ object SessionExporter {
             val mk = markerMap[sec]
             row.add(if (mk != null) "\"${mk.replace("\"", "\"\"")}\"" else "")
 
-            for (s in slots) {
+            for (s in hrSlots) {
                 val bpm = bpmBySec[s]?.get(sec)?.first
                 row.add(bpm?.let { "$it.0" } ?: "")
                 row.add(bpm?.let { zone(it).toString() } ?: "")
@@ -111,9 +127,15 @@ object SessionExporter {
                 row.add(if (!rrs.isNullOrEmpty()) String.format(Locale.US, "%.1f", rrs.average()) else "")
             }
 
+            if (breathSamples.isNotEmpty()) {
+                val b = breathBySec[sec]?.first
+                row.add(b?.let { String.format(Locale.US, "%.1f", it.brpm) } ?: "")
+                row.add(b?.rawStretch?.let { String.format(Locale.US, "%.1f", it) } ?: "")
+            }
+
             val refBpm = bpmBySec[refSlot]?.get(sec)?.first
             val refZone = refBpm?.let { zone(it) }
-            for (s in slots) {
+            for (s in hrSlots) {
                 if (s == refSlot) continue
                 val bpm = bpmBySec[s]?.get(sec)?.first
                 if (bpm != null && refBpm != null && refZone != null) {

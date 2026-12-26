@@ -13,6 +13,7 @@ class BleSensorClient(
     private val context: Context,
     val slot: SlotId,
     private val onHeartRate: (SlotId, Int, List<Double>, Long) -> Unit,
+    private val onBreath: (SlotId, Double, Double?, Long) -> Unit,
     private val onEcg: (SlotId, IntArray, Long) -> Unit,
     private val onState: (SlotId, String, Boolean, Int?, Boolean, Boolean) -> Unit
 ) {
@@ -27,6 +28,11 @@ class BleSensorClient(
         val POLAR_PMD_SERVICE: UUID = UUID.fromString("fb005c80-02e7-f387-1cad-8acd2d8df0c8")
         val POLAR_PMD_CONTROL: UUID = UUID.fromString("fb005c81-02e7-f387-1cad-8acd2d8df0c8")
         val POLAR_PMD_DATA: UUID = UUID.fromString("fb005c82-02e7-f387-1cad-8acd2d8df0c8")
+
+        // Nordic UART Service (NUS) for Raspberry Pi Pico Plus Breath Sensor
+        // Accepts UTF-8 text lines like "14.5\n" (brpm) or "14.5,24310\n" (brpm,raw_adc)
+        val NUS_SERVICE: UUID = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
+        val NUS_TX_NOTIFY: UUID = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")
     }
 
     private var gatt: BluetoothGatt? = null
@@ -141,6 +147,18 @@ class BleSensorClient(
                 return
             }
 
+            if (slot.isBreathSensor) {
+                val nusChar = g.getService(NUS_SERVICE)?.getCharacteristic(NUS_TX_NOTIFY)
+                if (nusChar != null) {
+                    enableNotify(g, nusChar)
+                    onState(slot, "Connected (NUS)", true, batteryPct, false, false)
+                    return
+                }
+                // Fallback: allow any notify characteristic under NUS or custom Pico service if present
+                onState(slot, "No NUS 6E400001 service", false, null, false, false)
+                return
+            }
+
             val hrSvc = g.getService(HR_SERVICE)
             val hrChar = hrSvc?.getCharacteristic(HR_MEASUREMENT)
             if (hrChar == null) {
@@ -235,6 +253,15 @@ class BleSensorClient(
 
             if (bpm in 25..255) {
                 onHeartRate(slot, bpm, rrs, nowWall)
+            }
+        } else if (uuid == NUS_TX_NOTIFY && data.isNotEmpty()) {
+            // Parse Pico Plus rubber-cord breath stream: "brpm\n" or "brpm,raw_adc\n"
+            val text = String(data, Charsets.UTF_8).trim()
+            val parts = text.split(',', ';', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+            val brpm = parts.getOrNull(0)?.toDoubleOrNull()
+            val raw = parts.getOrNull(1)?.toDoubleOrNull()
+            if (brpm != null && brpm in 0.0..80.0) {
+                onBreath(slot, brpm, raw, nowWall)
             }
         } else if (uuid == POLAR_PMD_DATA && data.size >= 13) {
             if ((data[0].toInt() and 0xFF) != 0x00) return
