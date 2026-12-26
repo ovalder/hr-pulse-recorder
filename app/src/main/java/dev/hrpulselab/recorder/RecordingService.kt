@@ -1,0 +1,369 @@
+package dev.hrpulselab.recorder
+
+import android.app.*
+import android.bluetooth.BluetoothDevice
+import android.content.Context
+import android.content.Intent
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.text.SimpleDateFormat
+import java.util.*
+import java.util.concurrent.ConcurrentHashMap
+
+class RecordingService : Service() {
+    companion object {
+        private const val CHANNEL_ID = "hr_pulse_recording_channel"
+        private const val NOTIF_ID = 1001
+    }
+
+    inner class LocalBinder : Binder() {
+        fun getService(): RecordingService = this@RecordingService
+    }
+
+    private val binder = LocalBinder()
+    private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var tickerJob: Job? = null
+
+    private val bleClients = mutableMapOf<SlotId, BleSensorClient>()
+    private val sppClient = R6ProSppClient(SlotId.OTOZABU, ::handleHeartRate, ::handleSensorState)
+
+    private val lock = Any()
+    private var mode: RecordingMode = RecordingMode.READY
+    private var sessionStartElapsedMs: Long? = null
+    private var sessionStartWallMs: Long = System.currentTimeMillis()
+    private var accumulatedSec: Double = 0.0
+    private var activeSegmentStartMs: Long? = null
+
+    private val samplesBySlot = ConcurrentHashMap<SlotId, MutableList<HrSample>>()
+    private val ecgSamples = ArrayList<EcgSample>(65536)
+    private val markers = mutableListOf<MarkerEvent>()
+    private val sensorStates = ConcurrentHashMap<SlotId, SensorUiState>()
+
+    private val _uiState = MutableStateFlow(RecorderSnapshot())
+    val uiState: StateFlow<RecorderSnapshot> = _uiState.asStateFlow()
+
+    override fun onCreate() {
+        super.onCreate()
+        SlotId.entries.forEach {
+            samplesBySlot[it] = mutableListOf()
+            sensorStates[it] = SensorUiState(it)
+            if (!it.isSpp) {
+                bleClients[it] = BleSensorClient(this, it, ::handleHeartRate, ::handleEcg, ::handleSensorState)
+            }
+        }
+        createNotificationChannel()
+        startForeground(NOTIF_ID, buildNotification("Ready — tap sensors to connect"))
+        acquireWakeLock()
+        startTicker()
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        tickerJob?.cancel()
+        bleClients.values.forEach { it.disconnect() }
+        sppClient.disconnect()
+        releaseWakeLock()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun acquireWakeLock() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (wakeLock == null) {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HRPulseRecorder::RideWakeLock")
+        }
+        if (wakeLock?.isHeld == false) {
+            wakeLock?.acquire(6 * 60 * 60 * 1000L) // up to 6 hours
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {}
+    }
+
+    private fun startTicker() {
+        tickerJob?.cancel()
+        tickerJob = serviceScope.launch {
+            while (isActive) {
+                publishSnapshot()
+                if (mode == RecordingMode.RECORDING) {
+                    updateNotification(formatNotifText())
+                }
+                delay(1000)
+            }
+        }
+    }
+
+    fun connectDevice(slot: SlotId, device: BluetoothDevice) {
+        val prev = sensorStates[slot] ?: SensorUiState(slot)
+        sensorStates[slot] = prev.copy(
+            deviceName = try { device.name } catch (_: SecurityException) { null } ?: slot.displayName,
+            deviceAddress = device.address,
+            status = "Connecting…"
+        )
+        if (slot.isSpp) {
+            sppClient.connect(device)
+        } else {
+            bleClients[slot]?.connect(device)
+        }
+        publishSnapshot()
+    }
+
+    fun disconnectDevice(slot: SlotId) {
+        if (slot.isSpp) {
+            sppClient.disconnect()
+        } else {
+            bleClients[slot]?.disconnect()
+        }
+    }
+
+    fun togglePolarEcg(enable: Boolean) {
+        bleClients[SlotId.POLAR]?.togglePolarEcg(enable)
+    }
+
+    fun startOrResumeRecording() {
+        synchronized(lock) {
+            if (mode == RecordingMode.RECORDING) return
+            val nowMs = SystemClock.elapsedRealtime()
+            if (sessionStartElapsedMs == null) {
+                sessionStartElapsedMs = nowMs
+                sessionStartWallMs = System.currentTimeMillis()
+                accumulatedSec = 0.0
+            }
+            activeSegmentStartMs = nowMs
+            mode = RecordingMode.RECORDING
+        }
+        acquireWakeLock()
+        publishSnapshot("Recording live in background (screen off OK)")
+        updateNotification(formatNotifText())
+    }
+
+    fun pauseRecording() {
+        synchronized(lock) {
+            if (mode != RecordingMode.RECORDING) return
+            val nowMs = SystemClock.elapsedRealtime()
+            val segStart = activeSegmentStartMs
+            if (segStart != null) {
+                accumulatedSec += (nowMs - segStart) / 1000.0
+            }
+            activeSegmentStartMs = null
+            mode = RecordingMode.PAUSED
+        }
+        publishSnapshot("Paused — tap Resume or Stop & Save")
+        updateNotification("Paused · ${formatMmSs(currentElapsedSec())}")
+    }
+
+    fun addMarker(label: String) {
+        synchronized(lock) {
+            markers.add(MarkerEvent(currentElapsedSec(), label))
+        }
+        publishSnapshot("Marked phase: $label")
+    }
+
+    fun resetSession() {
+        synchronized(lock) {
+            mode = RecordingMode.READY
+            sessionStartElapsedMs = null
+            activeSegmentStartMs = null
+            accumulatedSec = 0.0
+            SlotId.entries.forEach { samplesBySlot[it]?.clear() }
+            ecgSamples.clear()
+            markers.clear()
+            SlotId.entries.forEach { s ->
+                val cur = sensorStates[s] ?: SensorUiState(s)
+                sensorStates[s] = cur.copy(packetCount = 0)
+            }
+        }
+        publishSnapshot("Reset — sensors stay connected (READY)")
+        updateNotification("Ready — tap Start Recording")
+    }
+
+    fun saveAndStop(name: String, includeEcg: Boolean, onDone: (String) -> Unit) {
+        pauseRecording()
+        val finalName = name.ifBlank {
+            "Ride ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())}"
+        }
+
+        val samplesCopy: Map<SlotId, List<HrSample>>
+        val markersCopy: List<MarkerEvent>
+        val ecgCopy: List<EcgSample>
+        val startWall: Long
+        val durSec: Double
+        val devCount: Int
+
+        synchronized(lock) {
+            samplesCopy = SlotId.entries.associateWith { samplesBySlot[it]?.toList().orEmpty() }
+            markersCopy = markers.toList()
+            ecgCopy = if (includeEcg) ecgSamples.toList() else emptyList()
+            startWall = sessionStartWallMs
+            durSec = currentElapsedSec()
+            devCount = samplesCopy.values.count { it.isNotEmpty() }
+        }
+
+        publishSnapshot("Building real-data CSV & uploading to Cloudflare…")
+
+        serviceScope.launch(Dispatchers.IO) {
+            val csv = SessionExporter.buildSessionCsv(samplesCopy, markersCopy, startWall)
+            val ecgCsv = SessionExporter.buildEcgCsv(ecgCopy)
+            val localFile = SessionExporter.saveLocalBackup(this@RecordingService, finalName, csv, ecgCsv)
+            val uploadRes = SessionExporter.uploadToCloudflare(finalName, durSec, devCount, csv, ecgCsv)
+
+            val resultMsg = if (uploadRes.isSuccess) {
+                val id = uploadRes.getOrNull().orEmpty()
+                "✓ Uploaded to Cloudflare ($id) & saved locally: ${localFile.name}"
+            } else {
+                "⚠ Saved locally (${localFile.name}), cloud upload failed: ${uploadRes.exceptionOrNull()?.message}"
+            }
+
+            withContext(Dispatchers.Main) {
+                publishSnapshot(resultMsg)
+                updateNotification("Saved: $finalName")
+                onDone(resultMsg)
+            }
+        }
+    }
+
+    private fun currentElapsedSec(): Double {
+        val seg = activeSegmentStartMs
+        return if (mode == RecordingMode.RECORDING && seg != null) {
+            accumulatedSec + (SystemClock.elapsedRealtime() - seg) / 1000.0
+        } else {
+            accumulatedSec
+        }
+    }
+
+    private fun handleHeartRate(slot: SlotId, bpm: Int, rrs: List<Double>, wallMs: Long) {
+        synchronized(lock) {
+            val cur = sensorStates[slot] ?: SensorUiState(slot)
+            val newCount = if (mode == RecordingMode.RECORDING) cur.packetCount + 1 else cur.packetCount
+            sensorStates[slot] = cur.copy(
+                latestBpm = bpm,
+                latestRrMs = rrs.lastOrNull() ?: cur.latestRrMs,
+                packetCount = newCount,
+                connected = true
+            )
+            if (mode == RecordingMode.RECORDING) {
+                val tSec = currentElapsedSec()
+                samplesBySlot[slot]?.add(HrSample(tSec, wallMs, bpm, rrs))
+            }
+        }
+    }
+
+    private fun handleEcg(slot: SlotId, batchUv: IntArray, wallMs: Long) {
+        if (mode != RecordingMode.RECORDING) return
+        val nowSec = currentElapsedSec()
+        val dtSec = 1.0 / 130.0
+        synchronized(lock) {
+            if (ecgSamples.size > 1_500_000) return // ~3h cap
+            for (i in batchUv.indices) {
+                val offsetSec = (batchUv.size - 1 - i) * dtSec
+                val t = maxOf(0.0, nowSec - offsetSec)
+                val w = wallMs - (offsetSec * 1000.0).toLong()
+                ecgSamples.add(EcgSample(t, w, batchUv[i]))
+            }
+        }
+    }
+
+    private fun handleSensorState(
+        slot: SlotId,
+        status: String,
+        connected: Boolean,
+        batteryPct: Int?,
+        supportsEcg: Boolean,
+        ecgStreaming: Boolean
+    ) {
+        val cur = sensorStates[slot] ?: SensorUiState(slot)
+        sensorStates[slot] = cur.copy(
+            status = status,
+            connected = connected,
+            batteryPct = batteryPct ?: cur.batteryPct,
+            supportsEcg = supportsEcg,
+            ecgStreaming = ecgStreaming
+        )
+        publishSnapshot()
+    }
+
+    private fun publishSnapshot(message: String? = null) {
+        val msg = message ?: _uiState.value.statusMessage
+        _uiState.value = RecorderSnapshot(
+            mode = mode,
+            elapsedSec = currentElapsedSec(),
+            ecgSampleCount = synchronized(lock) { ecgSamples.size },
+            sensors = SlotId.entries.associateWith { sensorStates[it] ?: SensorUiState(it) },
+            statusMessage = msg
+        )
+    }
+
+    private fun formatNotifText(): String {
+        val parts = SlotId.entries.mapNotNull { slot ->
+            val st = sensorStates[slot]
+            if (st?.latestBpm != null && st.connected) "${slot.key.replaceFirstChar { it.uppercase() }} ${st.latestBpm}" else null
+        }
+        val t = formatMmSs(currentElapsedSec())
+        return if (parts.isEmpty()) "Recording $t" else "$t · ${parts.joinToString(" | ")}"
+    }
+
+    private fun formatMmSs(sec: Double): String {
+        val s = maxOf(0, sec.toInt())
+        val h = s / 3600
+        val m = (s % 3600) / 60
+        val rem = s % 60
+        return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, rem)
+        else String.format(Locale.US, "%02d:%02d", m, rem)
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "HR Pulse Background Recording",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Keeps Polar H10, R6 Pro, Pixel Watch 4, and Garmin streaming with screen off"
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+            .setContentTitle("HR Pulse Recorder")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_ID, buildNotification(text))
+    }
+}

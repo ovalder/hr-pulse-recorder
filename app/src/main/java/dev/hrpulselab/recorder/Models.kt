@@ -1,0 +1,54 @@
+package dev.hrpulselab.recorder
+
+enum class SlotId(val key: String, val displayName: String, val colorHex: String, val isSpp: Boolean = false) {
+    POLAR("polar", "Polar H10", "#38BDF8"),
+    OTOZABU("otozabu", "Otozabu R6 Pro", "#FB923C", isSpp = true),
+    PIXEL("pixel", "Pixel Watch 4", "#E879F9"),
+    GARMIN("garmin", "Garmin Venu 2", "#34D399")
+}
+
+data class HrSample(
+    val tSec: Double,
+    val wallMs: Long,
+    val bpm: Int,
+    val rrIntervalsMs: List<Double> = emptyList()
+)
+
+data class EcgSample(
+    val tSec: Double,
+    val wallMs: Long,
+    val uv: Int
+)
+
+data class MarkerEvent(
+    val tSec: Double,
+    val label: String
+)
+
+data class SensorUiState(
+    val slot: SlotId,
+    val status: String = "Disconnected",
+    val connected: Boolean = false,
+    val deviceName: String? = null,
+    val deviceAddress: String? = null,
+    val latestBpm: Int? = null,
+    val latestRrMs: Double? = null,
+    val batteryPct: Int? = null,
+    val packetCount: Int = 0,
+    val supportsEcg: Boolean = false,
+    val ecgStreaming: Boolean = false
+)
+
+enum class RecordingMode {
+    READY,
+    RECORDING,
+    PAUSED
+}
+
+data class RecorderSnapshot(
+    val mode: RecordingMode = RecordingMode.READY,
+    val elapsedSec: Double = 0.0,
+    val ecgSampleCount: Int = 0,
+    val sensors: Map<SlotId, SensorUiState> = SlotId.entries.associateWith { SensorUiState(it) },
+    val statusMessage: String = "Connect sensors, then tap Start Recording"
+)
