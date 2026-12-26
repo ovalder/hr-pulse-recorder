@@ -280,6 +280,7 @@ class MainActivity : AppCompatActivity() {
                 bits.add(String.format(Locale.US, "In %.1f·H %.1f·Out %.1f·H %.1f s", st.latestInhaleSec, pIn, st.latestExhaleSec, pOut))
             }
             st.latestRawStretch?.let { bits.add("raw ${it.toInt()}") }
+            if (slot == SlotId.PICO_BREATH && snap.picoRawSampleCount > 0) bits.add("50Hz ${snap.picoRawSampleCount}")
             if (slot == SlotId.POLAR && snap.ecgSampleCount > 0) bits.add("ECG ${snap.ecgSampleCount}")
             refs.metaText.text = bits.joinToString(" · ")
             refs.btnConnect.text = if (st.connected) "Disconnect" else if (slot.isSpp) "Pick R6 Pro (Paired)" else "Connect BLE"
@@ -303,12 +304,18 @@ class MainActivity : AppCompatActivity() {
             isChecked = true
             setTextColor(Color.WHITE)
         }
+        val chkPicoRaw = CheckBox(this).apply {
+            text = "Record Pico Plus 50 Hz Raw Resistance"
+            isChecked = true
+            setTextColor(Color.WHITE)
+        }
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val p = dp(18)
             setPadding(p, dp(8), p, dp(8))
             addView(input)
             addView(chkEcg)
+            addView(chkPicoRaw)
         }
         AlertDialog.Builder(this)
             .setTitle("Start Recording")
@@ -316,7 +323,8 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("● Start") { _, _ ->
                 svc.startOrResumeRecording(
                     customName = input.text.toString().trim(),
-                    enableEcg = chkEcg.isChecked
+                    enableEcg = chkEcg.isChecked,
+                    enablePicoRaw = chkPicoRaw.isChecked
                 )
             }
             .setNegativeButton("Cancel", null)
@@ -337,18 +345,25 @@ class MainActivity : AppCompatActivity() {
             isEnabled = svc.uiState.value.ecgSampleCount > 0
             setTextColor(Color.WHITE)
         }
+        val includePicoRaw = CheckBox(this).apply {
+            text = "Save Pico Plus 50 Hz Raw CSV locally (${svc.uiState.value.picoRawSampleCount} samples)"
+            isChecked = svc.uiState.value.picoRawSampleCount > 0
+            isEnabled = svc.uiState.value.picoRawSampleCount > 0
+            setTextColor(Color.WHITE)
+        }
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val p = dp(18)
             setPadding(p, dp(8), p, dp(8))
             addView(input)
             addView(includeEcg)
+            addView(includePicoRaw)
         }
         AlertDialog.Builder(this)
             .setTitle("Stop & Save to Cloudflare")
             .setView(layout)
             .setPositiveButton("Save & Upload") { _, _ ->
-                svc.saveAndStop(input.text.toString().trim(), includeEcg.isChecked) { msg ->
+                svc.saveAndStop(input.text.toString().trim(), includeEcg.isChecked, includePicoRaw.isChecked) { msg ->
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 }
             }

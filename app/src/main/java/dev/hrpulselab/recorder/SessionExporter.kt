@@ -182,13 +182,29 @@ object SessionExporter {
         return sb.toString()
     }
 
-    fun saveLocalBackup(context: Context, name: String, csv: String, ecgCsv: String): File {
+    fun buildPicoRawCsv(rawSamples: List<PicoRawSample>): String {
+        if (rawSamples.isEmpty()) return ""
+        val sb = StringBuilder(rawSamples.size * 44)
+        sb.appendLine("sample_index,elapsed_sec,iso_timestamp,resistance_value")
+        rawSamples.forEachIndexed { idx, pt ->
+            sb.append(idx).append(',')
+                .append(String.format(Locale.US, "%.4f", pt.tSec)).append(',')
+                .append(iso(pt.wallMs)).append(',')
+                .append(String.format(Locale.US, "%.3f", pt.value)).append('\n')
+        }
+        return sb.toString()
+    }
+
+    fun saveLocalBackup(context: Context, name: String, csv: String, ecgCsv: String, picoRawCsv: String = ""): File {
         val safe = name.replace(Regex("[^a-zA-Z0-9_-]"), "_")
         val dir = context.getExternalFilesDir(null) ?: context.filesDir
         val out = File(dir, "$safe.csv")
         out.writeText(csv)
         if (ecgCsv.isNotEmpty()) {
             File(dir, "${safe}_ecg.csv").writeText(ecgCsv)
+        }
+        if (picoRawCsv.isNotEmpty()) {
+            File(dir, "${safe}_pico_raw.csv").writeText(picoRawCsv)
         }
         return out
     }

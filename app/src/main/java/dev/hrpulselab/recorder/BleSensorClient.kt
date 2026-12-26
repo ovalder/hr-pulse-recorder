@@ -14,6 +14,7 @@ class BleSensorClient(
     val slot: SlotId,
     private val onHeartRate: (SlotId, Int, List<Double>, Long) -> Unit,
     private val onBreath: (SlotId, BreathSample) -> Unit,
+    private val onPicoRaw: (SlotId, DoubleArray, Long) -> Unit,
     private val onEcg: (SlotId, IntArray, Long) -> Unit,
     private val onState: (SlotId, String, Boolean, Int?, Boolean, Boolean) -> Unit
 ) {
@@ -255,33 +256,47 @@ class BleSensorClient(
                 onHeartRate(slot, bpm, rrs, nowWall)
             }
         } else if (uuid == NUS_TX_NOTIFY && data.isNotEmpty()) {
-            // Parse Pico Plus rubber-cord breath stream (UTF-8 CSV line):
-            //   Full cycle: brpm,inhale_s,pause_in_s,exhale_s,pause_out_s[,raw_adc]
-            //   Simple:     brpm[,raw_adc]
+            // Parse Pico Plus rubber-cord breath stream (UTF-8 lines):
+            //   50 Hz raw resistance batch: R,v1,v2,v3,...\n  (ohms / ADC / volts)
+            //   Full breath cycle:          brpm,inhale_s,pause_in_s,exhale_s,pause_out_s[,raw_adc]\n
+            //   Simple breath rate:         brpm[,raw_adc]\n
             val text = String(data, Charsets.UTF_8).trim()
-            val parts = text.split(',', ';', ' ').map { it.trim() }.filter { it.isNotEmpty() }
-            val brpm = parts.getOrNull(0)?.toDoubleOrNull()
-            if (brpm != null && brpm in 0.0..80.0) {
-                val sample = if (parts.size >= 5) {
-                    BreathSample(
-                        tSec = 0.0, // overwritten with session elapsedSec in RecordingService
-                        wallMs = nowWall,
-                        brpm = brpm,
-                        inhaleSec = parts[1].toDoubleOrNull(),
-                        pauseInSec = parts[2].toDoubleOrNull(),
-                        exhaleSec = parts[3].toDoubleOrNull(),
-                        pauseOutSec = parts[4].toDoubleOrNull(),
-                        rawStretch = parts.getOrNull(5)?.toDoubleOrNull()
-                    )
-                } else {
-                    BreathSample(
-                        tSec = 0.0,
-                        wallMs = nowWall,
-                        brpm = brpm,
-                        rawStretch = parts.getOrNull(1)?.toDoubleOrNull()
-                    )
+            for (line in text.split('\n', '\r')) {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+                if (trimmed.startsWith("R,", ignoreCase = true)) {
+                    val vals = trimmed.substring(2)
+                        .split(',')
+                        .mapNotNull { it.trim().toDoubleOrNull() }
+                    if (vals.isNotEmpty()) {
+                        onPicoRaw(slot, vals.toDoubleArray(), nowWall)
+                    }
+                    continue
                 }
-                onBreath(slot, sample)
+                val parts = trimmed.split(',', ';', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+                val brpm = parts.getOrNull(0)?.toDoubleOrNull()
+                if (brpm != null && brpm in 0.0..80.0) {
+                    val sample = if (parts.size >= 5) {
+                        BreathSample(
+                            tSec = 0.0, // overwritten with session elapsedSec in RecordingService
+                            wallMs = nowWall,
+                            brpm = brpm,
+                            inhaleSec = parts[1].toDoubleOrNull(),
+                            pauseInSec = parts[2].toDoubleOrNull(),
+                            exhaleSec = parts[3].toDoubleOrNull(),
+                            pauseOutSec = parts[4].toDoubleOrNull(),
+                            rawStretch = parts.getOrNull(5)?.toDoubleOrNull()
+                        )
+                    } else {
+                        BreathSample(
+                            tSec = 0.0,
+                            wallMs = nowWall,
+                            brpm = brpm,
+                            rawStretch = parts.getOrNull(1)?.toDoubleOrNull()
+                        )
+                    }
+                    onBreath(slot, sample)
+                }
             }
         } else if (uuid == POLAR_PMD_DATA && data.size >= 13) {
             if ((data[0].toInt() and 0xFF) != 0x00) return

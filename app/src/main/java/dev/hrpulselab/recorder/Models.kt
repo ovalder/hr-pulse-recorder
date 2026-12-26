@@ -32,6 +32,12 @@ data class BreathSample(
     val rawStretch: Double? = null
 )
 
+data class PicoRawSample(
+    val tSec: Double,
+    val wallMs: Long,
+    val value: Double
+)
+
 data class EcgSample(
     val tSec: Double,
     val wallMs: Long,
@@ -74,7 +80,9 @@ data class RecorderSnapshot(
     val elapsedSec: Double = 0.0,
     val sessionName: String = "",
     val recordEcgEnabled: Boolean = true,
+    val recordPicoRawEnabled: Boolean = true,
     val ecgSampleCount: Int = 0,
+    val picoRawSampleCount: Int = 0,
     val sensors: Map<SlotId, SensorUiState> = SlotId.entries.associateWith { SensorUiState(it) },
     val statusMessage: String = "Connect sensors, then tap Start Recording"
 )

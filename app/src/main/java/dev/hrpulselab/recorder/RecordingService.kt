@@ -39,6 +39,7 @@ class RecordingService : Service() {
     private var mode: RecordingMode = RecordingMode.READY
     private var sessionName: String = ""
     private var recordEcgEnabled: Boolean = true
+    private var recordPicoRawEnabled: Boolean = true
     private var sessionStartElapsedMs: Long? = null
     private var sessionStartWallMs: Long = System.currentTimeMillis()
     private var accumulatedSec: Double = 0.0
@@ -46,6 +47,7 @@ class RecordingService : Service() {
 
     private val samplesBySlot = ConcurrentHashMap<SlotId, MutableList<HrSample>>()
     private val breathSamples = mutableListOf<BreathSample>()
+    private val picoRawSamples = ArrayList<PicoRawSample>(32768)
     private val ecgSamples = ArrayList<EcgSample>(65536)
     private val markers = mutableListOf<MarkerEvent>()
     private val sensorStates = ConcurrentHashMap<SlotId, SensorUiState>()
@@ -59,7 +61,7 @@ class RecordingService : Service() {
             samplesBySlot[it] = mutableListOf()
             sensorStates[it] = SensorUiState(it)
             if (!it.isSpp) {
-                bleClients[it] = BleSensorClient(this, it, ::handleHeartRate, ::handleBreath, ::handleEcg, ::handleSensorState)
+                bleClients[it] = BleSensorClient(this, it, ::handleHeartRate, ::handleBreath, ::handlePicoRaw, ::handleEcg, ::handleSensorState)
             }
         }
         createNotificationChannel()
@@ -139,7 +141,11 @@ class RecordingService : Service() {
         bleClients[SlotId.POLAR]?.togglePolarEcg(enable)
     }
 
-    fun startOrResumeRecording(customName: String? = null, enableEcg: Boolean? = null) {
+    fun startOrResumeRecording(
+        customName: String? = null,
+        enableEcg: Boolean? = null,
+        enablePicoRaw: Boolean? = null
+    ) {
         var shouldEnablePolarEcg = false
         synchronized(lock) {
             if (mode == RecordingMode.RECORDING) return
@@ -150,6 +156,7 @@ class RecordingService : Service() {
                 accumulatedSec = 0.0
                 sessionName = customName?.trim().orEmpty()
                 recordEcgEnabled = enableEcg ?: true
+                recordPicoRawEnabled = enablePicoRaw ?: true
                 shouldEnablePolarEcg = recordEcgEnabled
             }
             activeSegmentStartMs = nowMs
@@ -193,6 +200,7 @@ class RecordingService : Service() {
             accumulatedSec = 0.0
             SlotId.entries.forEach { samplesBySlot[it]?.clear() }
             breathSamples.clear()
+            picoRawSamples.clear()
             ecgSamples.clear()
             markers.clear()
             sessionName = ""
@@ -205,7 +213,7 @@ class RecordingService : Service() {
         updateNotification("Ready — tap Start Recording")
     }
 
-    fun saveAndStop(name: String, includeEcg: Boolean, onDone: (String) -> Unit) {
+    fun saveAndStop(name: String, includeEcg: Boolean, includePicoRaw: Boolean = true, onDone: (String) -> Unit) {
         pauseRecording()
         val chosenName = name.ifBlank { sessionName }
         val finalName = chosenName.ifBlank {
@@ -214,6 +222,7 @@ class RecordingService : Service() {
 
         val samplesCopy: Map<SlotId, List<HrSample>>
         val breathCopy: List<BreathSample>
+        val picoRawCopy: List<PicoRawSample>
         val markersCopy: List<MarkerEvent>
         val ecgCopy: List<EcgSample>
         val startWall: Long
@@ -223,6 +232,7 @@ class RecordingService : Service() {
         synchronized(lock) {
             samplesCopy = SlotId.entries.associateWith { samplesBySlot[it]?.toList().orEmpty() }
             breathCopy = breathSamples.toList()
+            picoRawCopy = if (includePicoRaw) picoRawSamples.toList() else emptyList()
             markersCopy = markers.toList()
             ecgCopy = if (includeEcg) ecgSamples.toList() else emptyList()
             startWall = sessionStartWallMs
@@ -235,14 +245,16 @@ class RecordingService : Service() {
         serviceScope.launch(Dispatchers.IO) {
             val csv = SessionExporter.buildSessionCsv(samplesCopy, breathCopy, markersCopy, startWall)
             val ecgCsv = SessionExporter.buildEcgCsv(ecgCopy)
-            val localFile = SessionExporter.saveLocalBackup(this@RecordingService, finalName, csv, ecgCsv)
+            val picoRawCsv = SessionExporter.buildPicoRawCsv(picoRawCopy)
+            val localFile = SessionExporter.saveLocalBackup(this@RecordingService, finalName, csv, ecgCsv, picoRawCsv)
             val uploadRes = SessionExporter.uploadToCloudflare(finalName, durSec, devCount, csv, ecgCsv)
+            val extra = if (picoRawCsv.isNotEmpty()) " (+ ${picoRawCopy.size} Pico 50Hz raw saved locally)" else ""
 
             val resultMsg = if (uploadRes.isSuccess) {
                 val id = uploadRes.getOrNull().orEmpty()
-                "✓ Uploaded to Cloudflare ($id) & saved locally: ${localFile.name}"
+                "✓ Uploaded to Cloudflare ($id) & saved locally: ${localFile.name}$extra"
             } else {
-                "⚠ Saved locally (${localFile.name}), cloud upload failed: ${uploadRes.exceptionOrNull()?.message}"
+                "⚠ Saved locally (${localFile.name})$extra, cloud upload failed: ${uploadRes.exceptionOrNull()?.message}"
             }
 
             withContext(Dispatchers.Main) {
@@ -299,6 +311,26 @@ class RecordingService : Service() {
         }
     }
 
+    private fun handlePicoRaw(slot: SlotId, batchValues: DoubleArray, wallMs: Long) {
+        synchronized(lock) {
+            val cur = sensorStates[slot] ?: SensorUiState(slot)
+            sensorStates[slot] = cur.copy(
+                latestRawStretch = batchValues.lastOrNull() ?: cur.latestRawStretch,
+                connected = true
+            )
+            if (mode != RecordingMode.RECORDING || !recordPicoRawEnabled) return
+            if (picoRawSamples.size > 1_000_000) return // ~5.5h cap at 50 Hz
+            val nowSec = currentElapsedSec()
+            val dtSec = 1.0 / 50.0
+            for (i in batchValues.indices) {
+                val offsetSec = (batchValues.size - 1 - i) * dtSec
+                val t = maxOf(0.0, nowSec - offsetSec)
+                val w = wallMs - (offsetSec * 1000.0).toLong()
+                picoRawSamples.add(PicoRawSample(t, w, batchValues[i]))
+            }
+        }
+    }
+
     private fun handleEcg(slot: SlotId, batchUv: IntArray, wallMs: Long) {
         if (mode != RecordingMode.RECORDING || !recordEcgEnabled) return
         val nowSec = currentElapsedSec()
@@ -340,7 +372,9 @@ class RecordingService : Service() {
             elapsedSec = currentElapsedSec(),
             sessionName = sessionName,
             recordEcgEnabled = recordEcgEnabled,
+            recordPicoRawEnabled = recordPicoRawEnabled,
             ecgSampleCount = synchronized(lock) { ecgSamples.size },
+            picoRawSampleCount = synchronized(lock) { picoRawSamples.size },
             sensors = SlotId.entries.associateWith { sensorStates[it] ?: SensorUiState(it) },
             statusMessage = msg
         )
