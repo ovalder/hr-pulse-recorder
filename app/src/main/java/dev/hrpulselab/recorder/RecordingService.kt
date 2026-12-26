@@ -279,18 +279,22 @@ class RecordingService : Service() {
         }
     }
 
-    private fun handleBreath(slot: SlotId, brpm: Double, rawStretch: Double?, wallMs: Long) {
+    private fun handleBreath(slot: SlotId, sample: BreathSample) {
         synchronized(lock) {
             val cur = sensorStates[slot] ?: SensorUiState(slot)
             val newCount = if (mode == RecordingMode.RECORDING) cur.packetCount + 1 else cur.packetCount
             sensorStates[slot] = cur.copy(
-                latestBrpm = brpm,
-                latestRawStretch = rawStretch,
+                latestBrpm = sample.brpm,
+                latestInhaleSec = sample.inhaleSec ?: cur.latestInhaleSec,
+                latestPauseInSec = sample.pauseInSec ?: cur.latestPauseInSec,
+                latestExhaleSec = sample.exhaleSec ?: cur.latestExhaleSec,
+                latestPauseOutSec = sample.pauseOutSec ?: cur.latestPauseOutSec,
+                latestRawStretch = sample.rawStretch ?: cur.latestRawStretch,
                 packetCount = newCount,
                 connected = true
             )
             if (mode == RecordingMode.RECORDING) {
-                breathSamples.add(BreathSample(currentElapsedSec(), wallMs, brpm, rawStretch))
+                breathSamples.add(sample.copy(tSec = currentElapsedSec()))
             }
         }
     }

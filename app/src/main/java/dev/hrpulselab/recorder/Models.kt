@@ -25,6 +25,10 @@ data class BreathSample(
     val tSec: Double,
     val wallMs: Long,
     val brpm: Double,
+    val inhaleSec: Double? = null,
+    val pauseInSec: Double? = null,
+    val exhaleSec: Double? = null,
+    val pauseOutSec: Double? = null,
     val rawStretch: Double? = null
 )
 
@@ -47,6 +51,10 @@ data class SensorUiState(
     val deviceAddress: String? = null,
     val latestBpm: Int? = null,
     val latestBrpm: Double? = null,
+    val latestInhaleSec: Double? = null,
+    val latestPauseInSec: Double? = null,
+    val latestExhaleSec: Double? = null,
+    val latestPauseOutSec: Double? = null,
     val latestRawStretch: Double? = null,
     val latestRrMs: Double? = null,
     val batteryPct: Int? = null,

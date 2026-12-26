@@ -90,6 +90,10 @@ object SessionExporter {
         }
         if (breathSamples.isNotEmpty()) {
             headers.add("pico_breath_brpm")
+            headers.add("pico_inhale_s")
+            headers.add("pico_pause_in_s")
+            headers.add("pico_exhale_s")
+            headers.add("pico_pause_out_s")
             headers.add("pico_breath_raw")
         }
         for (s in hrSlots) {
@@ -130,6 +134,10 @@ object SessionExporter {
             if (breathSamples.isNotEmpty()) {
                 val b = breathBySec[sec]?.first
                 row.add(b?.let { String.format(Locale.US, "%.1f", it.brpm) } ?: "")
+                row.add(b?.inhaleSec?.let { String.format(Locale.US, "%.2f", it) } ?: "")
+                row.add(b?.pauseInSec?.let { String.format(Locale.US, "%.2f", it) } ?: "")
+                row.add(b?.exhaleSec?.let { String.format(Locale.US, "%.2f", it) } ?: "")
+                row.add(b?.pauseOutSec?.let { String.format(Locale.US, "%.2f", it) } ?: "")
                 row.add(b?.rawStretch?.let { String.format(Locale.US, "%.1f", it) } ?: "")
             }
 

@@ -274,6 +274,11 @@ class MainActivity : AppCompatActivity() {
             val bits = mutableListOf("${st.packetCount} pts")
             st.batteryPct?.let { bits.add("🔋$it%") }
             st.latestRrMs?.let { bits.add("RR ${it.toInt()}ms") }
+            if (slot.isBreathSensor && st.latestInhaleSec != null && st.latestExhaleSec != null) {
+                val pIn = st.latestPauseInSec ?: 0.0
+                val pOut = st.latestPauseOutSec ?: 0.0
+                bits.add(String.format(Locale.US, "In %.1f·H %.1f·Out %.1f·H %.1f s", st.latestInhaleSec, pIn, st.latestExhaleSec, pOut))
+            }
             st.latestRawStretch?.let { bits.add("raw ${it.toInt()}") }
             if (slot == SlotId.POLAR && snap.ecgSampleCount > 0) bits.add("ECG ${snap.ecgSampleCount}")
             refs.metaText.text = bits.joinToString(" · ")
