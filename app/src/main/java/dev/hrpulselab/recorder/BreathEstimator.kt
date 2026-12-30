@@ -30,12 +30,111 @@ class BreathEstimator {
     // Rolling R-R buffer: (wallMs, rrMs) over last 45 s
     private val rrHistory = ArrayDeque<Pair<Long, Double>>(128)
 
+    // Rolling EDR beat features extracted from 130 Hz raw ECG: (wallMs, qrsAmpUv, rsSlopeUvPerSample)
+    private val edrHistory = ArrayDeque<Triple<Long, Double, Double>>(128)
+    private var ecgBaseEma: Double? = null
+    private var ecgAbsPeakEma: Double = 600.0
+    private val ecgWin = ArrayDeque<Int>(48) // last ~370 ms of raw ECG
+    private var ecgSampleIdx: Long = 0L
+    private var lastRPeakIdx: Long = -1000L
+
     fun reset() = synchronized(lock) {
         fastEma = null
         baseEma = null
         lastWavePushMs = 0L
         relWave.clear()
         rrHistory.clear()
+        edrHistory.clear()
+        ecgBaseEma = null
+        ecgAbsPeakEma = 600.0
+        ecgWin.clear()
+        ecgSampleIdx = 0L
+        lastRPeakIdx = -1000L
+    }
+
+    /**
+     * Extract per-beat QRS amplitude and R->S slope from 130 Hz Polar H10 ECG packets
+     * (runs in both READY and RECORDING modes for live web-side Charlton EDR estimation).
+     */
+    fun onEcgBatch(batchUv: IntArray, nowWallMs: Long) = synchronized(lock) {
+        if (batchUv.isEmpty()) return@synchronized
+        val dtMs = 1000.0 / 130.0
+        val winSize = 26 // ~200 ms lookback window centered on candidate R-peak
+        val mid = 12     // candidate index inside window (12 samples before/after for Q & S)
+
+        for (i in batchUv.indices) {
+            val raw = batchUv[i].toDouble()
+            val base = ecgBaseEma
+            val hp = if (base == null) {
+                ecgBaseEma = raw
+                0.0
+            } else {
+                val nb = 0.02 * raw + 0.98 * base
+                ecgBaseEma = nb
+                raw - nb
+            }
+
+            if (ecgWin.size >= winSize) ecgWin.removeFirst()
+            ecgWin.addLast(hp.toInt())
+            ecgSampleIdx++
+
+            if (ecgWin.size == winSize) {
+                val arr = ecgWin.toIntArray()
+                val cand = arr[mid]
+                val absCand = abs(cand).toDouble()
+                val thresh = max(250.0, ecgAbsPeakEma * 0.45)
+
+                if (absCand >= thresh && (ecgSampleIdx - lastRPeakIdx) >= 39) { // >= 300 ms refractory
+                    // Confirm local extremum (handles inverted electrode polarity automatically)
+                    val isPos = cand >= 0
+                    var isExtremum = true
+                    for (k in (mid - 4)..(mid + 4)) {
+                        if (k == mid) continue
+                        if ((isPos && arr[k] > cand) || (!isPos && arr[k] < cand)) {
+                            isExtremum = false
+                            break
+                        }
+                    }
+                    if (isExtremum) {
+                        lastRPeakIdx = ecgSampleIdx
+                        ecgAbsPeakEma = 0.85 * ecgAbsPeakEma + 0.15 * absCand
+
+                        // Find Q (before peak) and S (after peak) within +/- 10 samples (~77 ms)
+                        var qVal = cand
+                        var sVal = cand
+                        var sIdx = mid
+                        for (k in (mid - 10) until mid) {
+                            if (isPos && arr[k] < qVal) qVal = arr[k]
+                            if (!isPos && arr[k] > qVal) qVal = arr[k]
+                        }
+                        for (k in (mid + 1)..(mid + 10)) {
+                            if (isPos && arr[k] < sVal) { sVal = arr[k]; sIdx = k }
+                            if (!isPos && arr[k] > sVal) { sVal = arr[k]; sIdx = k }
+                        }
+
+                        val qrsAmp = abs(cand - sVal).toDouble().coerceAtLeast(abs(cand - qVal).toDouble())
+                        val ds = max(1, sIdx - mid)
+                        val rsSlope = abs(cand - sVal).toDouble() / ds.toDouble()
+
+                        val offsetSamples = (batchUv.size - 1 - i) + (winSize - 1 - mid)
+                        val beatWallMs = nowWallMs - (offsetSamples * dtMs).toLong()
+                        edrHistory.addLast(Triple(beatWallMs, qrsAmp, rsSlope))
+                    }
+                }
+            }
+        }
+        val cutoff = nowWallMs - 45_000L
+        while (edrHistory.isNotEmpty() && edrHistory.first().first < cutoff) {
+            edrHistory.removeFirst()
+        }
+    }
+
+    fun getEdrHistory(nowWallMs: Long = System.currentTimeMillis()): List<Triple<Long, Double, Double>> = synchronized(lock) {
+        val cutoff = nowWallMs - 45_000L
+        while (edrHistory.isNotEmpty() && edrHistory.first().first < cutoff) {
+            edrHistory.removeFirst()
+        }
+        edrHistory.toList()
     }
 
     fun onPicoRaw(values: DoubleArray, nowWallMs: Long) = synchronized(lock) {

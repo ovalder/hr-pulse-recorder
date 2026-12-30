@@ -362,6 +362,8 @@ class RecordingService : Service() {
     }
 
     private fun handleEcg(slot: SlotId, batchUv: IntArray, wallMs: Long) {
+        // Always feed live EDR beat-feature extractor (even in READY mode)
+        breathEstimator.onEcgBatch(batchUv, wallMs)
         if (mode != RecordingMode.RECORDING || !recordEcgEnabled) return
         val nowSec = currentElapsedSec()
         val dtSec = 1.0 / 130.0
@@ -459,6 +461,15 @@ class RecordingService : Service() {
                             })
                         }
                         put("rrHistory", rrArr)
+                        val edrArr = org.json.JSONArray()
+                        for ((ts, qrsAmp, rsSlope) in breathEstimator.getEdrHistory()) {
+                            edrArr.put(org.json.JSONArray().apply {
+                                put(ts)
+                                put(Math.round(qrsAmp))
+                                put(Math.round(rsSlope * 10.0) / 10.0)
+                            })
+                        }
+                        put("edrHistory", edrArr)
                     })
                     val arr = org.json.JSONArray()
                     val startIdx = maxOf(0, seriesCopy.size - 90)
