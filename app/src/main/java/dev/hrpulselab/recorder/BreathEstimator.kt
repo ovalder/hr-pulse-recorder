@@ -117,21 +117,30 @@ class BreathEstimator {
             }
         }
 
-        // Detrend with mean and smooth lightly (3-point moving avg)
-        val mean = grid.average()
-        val dt = DoubleArray(n) { grid[it] - mean }
+        // Remove slow HR drift with a centered ~12s moving-average high-pass (25 samples @ 2 Hz)
+        val hpWin = 12 // +/- 6 s
+        val dt = DoubleArray(n) { i ->
+            val lo = max(0, i - hpWin)
+            val hi = minOf(n - 1, i + hpWin)
+            var sum = 0.0
+            for (k in lo..hi) sum += grid[k]
+            grid[i] - sum / (hi - lo + 1)
+        }
+        // Smooth lightly (5-point triangular filter) to suppress single-beat jitter
         val sm = DoubleArray(n) { i ->
-            val a = dt[max(0, i - 1)]
-            val b = dt[i]
-            val c = dt[if (i + 1 < n) i + 1 else i]
-            (a + 2.0 * b + c) / 4.0
+            val a = dt[max(0, i - 2)]
+            val b = dt[max(0, i - 1)]
+            val c = dt[i]
+            val d = dt[minOf(n - 1, i + 1)]
+            val e = dt[minOf(n - 1, i + 2)]
+            (a + 2.0 * b + 3.0 * c + 2.0 * d + e) / 9.0
         }
 
         val maxAbs = sm.maxOfOrNull { abs(it) } ?: 0.0
-        if (maxAbs < 8.0) return@synchronized BreathEstimates()
+        if (maxAbs < 6.0) return@synchronized BreathEstimates()
 
-        // 1. RSA Peak-to-Peak BRPM (minimum peak distance 1.5 s = 3 samples, prominence >= 20% max)
-        val peakThresh = max(8.0, maxAbs * 0.20)
+        // 1. RSA Peak-to-Peak BRPM (min peak distance 1.5 s = 3 samples, >= 18% max)
+        val peakThresh = max(6.0, maxAbs * 0.18)
         val peaks = mutableListOf<Int>()
         for (i in 1 until n - 1) {
             if (sm[i] > sm[i - 1] && sm[i] >= sm[i + 1] && sm[i] >= peakThresh) {
@@ -149,7 +158,7 @@ class BreathEstimator {
         } else null
 
         // 2. Zero-Crossing BRPM (upward crossings of 0 with slight hysteresis)
-        val zcThresh = max(4.0, maxAbs * 0.12)
+        val zcThresh = max(3.0, maxAbs * 0.10)
         var armed = sm[0] < -zcThresh
         val crossings = mutableListOf<Int>()
         for (i in 1 until n) {
@@ -166,22 +175,30 @@ class BreathEstimator {
             if (brpm in 4.0..40.0) brpm else null
         } else null
 
-        // 3. Autocorrelation dominant lag (1.5 s .. 15.0 s -> lags 3 .. 30 at 2 Hz)
+        // 3. Autocorrelation: find strongest LOCAL MAXIMUM lag (1.5..15.0 s -> lags 3..30 @ 2 Hz)
+        // Never pick the monotonically falling slope at minLag (which previously pinned to 40.0).
         val minLag = 3
         val maxLag = minOf(30, n / 2)
+        val norm0 = sm.sumOf { it * it }
         var bestLag = -1
         var bestCorr = 0.0
-        val norm0 = sm.sumOf { it * it }
-        if (norm0 > 1.0 && maxLag >= minLag) {
-            for (lag in minLag..maxLag) {
+        if (norm0 > 1.0 && maxLag > minLag + 1) {
+            val corrArr = DoubleArray(maxLag + 1)
+            for (lag in 1..maxLag) {
                 var num = 0.0
                 for (i in 0 until (n - lag)) {
                     num += sm[i] * sm[i + lag]
                 }
-                val corr = num / norm0
-                if (corr > bestCorr) {
-                    bestCorr = corr
-                    bestLag = lag
+                corrArr[lag] = num / (norm0 * ((n - lag).toDouble() / n.toDouble()))
+            }
+            var seenDip = false
+            for (lag in minLag until maxLag) {
+                if (corrArr[lag] <= 0.0 || corrArr[lag] < corrArr[lag - 1]) seenDip = true
+                if (seenDip && corrArr[lag] > corrArr[lag - 1] && corrArr[lag] >= corrArr[lag + 1]) {
+                    if (corrArr[lag] > bestCorr) {
+                        bestCorr = corrArr[lag]
+                        bestLag = lag
+                    }
                 }
             }
         }
