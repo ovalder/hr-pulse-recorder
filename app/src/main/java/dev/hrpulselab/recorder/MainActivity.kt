@@ -40,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStartPause: Button
     private lateinit var btnStopSave: Button
     private lateinit var sensorContainer: LinearLayout
+    private lateinit var breathChart: BreathChartView
 
     private val cardViews = mutableMapOf<SlotId, SensorCardRefs>()
 
@@ -77,6 +78,7 @@ class MainActivity : AppCompatActivity() {
         btnStartPause = findViewById(R.id.btnStartPause)
         btnStopSave = findViewById(R.id.btnStopSave)
         sensorContainer = findViewById(R.id.sensorContainer)
+        breathChart = findViewById(R.id.breathChart)
 
         buildSensorCards()
         ensurePermissions()
@@ -236,6 +238,7 @@ class MainActivity : AppCompatActivity() {
         txtTimer.text = if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, rem)
         else String.format(Locale.US, "%02d:%02d", m, rem)
         txtStatus.text = snap.statusMessage
+        breathChart.updateData(snap.relativeWave, snap.brpmSeries)
 
         when (snap.mode) {
             RecordingMode.READY -> {

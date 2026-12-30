@@ -144,6 +144,13 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
+        <!-- Live Relative Breathing Stretch & Multi-Method BRPM Chart -->
+        <dev.hrpulselab.recorder.BreathChartView
+            android:id="@+id/breathChart"
+            android:layout_width="match_parent"
+            android:layout_height="190dp"
+            android:layout_marginTop="12dp" />
+
         <!-- Sensor Cards Container -->
         <LinearLayout
             android:id="@+id/sensorContainer"

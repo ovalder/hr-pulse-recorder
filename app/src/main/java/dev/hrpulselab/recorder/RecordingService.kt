@@ -52,6 +52,12 @@ class RecordingService : Service() {
     private val markers = mutableListOf<MarkerEvent>()
     private val sensorStates = ConcurrentHashMap<SlotId, SensorUiState>()
 
+    // Live breathing wave + multi-method R-R BRPM estimation & cloud live push
+    private val breathEstimator = BreathEstimator()
+    private val liveBrpmSeries = ArrayDeque<BreathChartView.BrpmPoint>(120)
+    private var lastLiveEstimates = BreathEstimates()
+    @Volatile private var livePushInFlight = false
+
     private val _uiState = MutableStateFlow(RecorderSnapshot())
     val uiState: StateFlow<RecorderSnapshot> = _uiState.asStateFlow()
 
@@ -105,6 +111,23 @@ class RecordingService : Service() {
         tickerJob?.cancel()
         tickerJob = serviceScope.launch {
             while (isActive) {
+                val nowWall = System.currentTimeMillis()
+                lastLiveEstimates = breathEstimator.estimateFromRr(nowWall)
+                val picoSt = sensorStates[SlotId.PICO_BREATH]
+                val polarSt = sensorStates[SlotId.POLAR]
+                if (picoSt?.connected == true || polarSt?.connected == true) {
+                    val pt = BreathChartView.BrpmPoint(
+                        pico = picoSt?.latestBrpm,
+                        rsaPeak = lastLiveEstimates.rsaPeakBrpm,
+                        zeroCross = lastLiveEstimates.zeroCrossBrpm,
+                        autoCorr = lastLiveEstimates.autoCorrBrpm
+                    )
+                    synchronized(lock) {
+                        if (liveBrpmSeries.size >= 120) liveBrpmSeries.removeFirst()
+                        liveBrpmSeries.addLast(pt)
+                    }
+                    pushLiveSnapshot()
+                }
                 publishSnapshot()
                 if (mode == RecordingMode.RECORDING) {
                     updateNotification(formatNotifText())
@@ -203,6 +226,9 @@ class RecordingService : Service() {
             picoRawSamples.clear()
             ecgSamples.clear()
             markers.clear()
+            liveBrpmSeries.clear()
+            breathEstimator.reset()
+            lastLiveEstimates = BreathEstimates()
             sessionName = ""
             SlotId.entries.forEach { s ->
                 val cur = sensorStates[s] ?: SensorUiState(s)
@@ -289,6 +315,9 @@ class RecordingService : Service() {
                 samplesBySlot[slot]?.add(HrSample(tSec, wallMs, bpm, rrs))
             }
         }
+        if (slot == SlotId.POLAR && rrs.isNotEmpty()) {
+            breathEstimator.onRrIntervals(rrs, wallMs)
+        }
     }
 
     private fun handleBreath(slot: SlotId, sample: BreathSample) {
@@ -312,6 +341,7 @@ class RecordingService : Service() {
     }
 
     private fun handlePicoRaw(slot: SlotId, batchValues: DoubleArray, wallMs: Long) {
+        breathEstimator.onPicoRaw(batchValues, wallMs)
         synchronized(lock) {
             val cur = sensorStates[slot] ?: SensorUiState(slot)
             sensorStates[slot] = cur.copy(
@@ -367,6 +397,7 @@ class RecordingService : Service() {
 
     private fun publishSnapshot(message: String? = null) {
         val msg = message ?: _uiState.value.statusMessage
+        val seriesCopy = synchronized(lock) { liveBrpmSeries.toList() }
         _uiState.value = RecorderSnapshot(
             mode = mode,
             elapsedSec = currentElapsedSec(),
@@ -375,9 +406,81 @@ class RecordingService : Service() {
             recordPicoRawEnabled = recordPicoRawEnabled,
             ecgSampleCount = synchronized(lock) { ecgSamples.size },
             picoRawSampleCount = synchronized(lock) { picoRawSamples.size },
+            relativeWave = breathEstimator.getRelativeWave(),
+            brpmSeries = seriesCopy,
+            rsaPeakBrpm = lastLiveEstimates.rsaPeakBrpm,
+            zeroCrossBrpm = lastLiveEstimates.zeroCrossBrpm,
+            autoCorrBrpm = lastLiveEstimates.autoCorrBrpm,
             sensors = SlotId.entries.associateWith { sensorStates[it] ?: SensorUiState(it) },
             statusMessage = msg
         )
+    }
+
+    private fun pushLiveSnapshot() {
+        if (livePushInFlight) return
+        livePushInFlight = true
+        val wave = breathEstimator.getRelativeWave()
+        val seriesCopy = synchronized(lock) { liveBrpmSeries.toList() }
+        val pico = sensorStates[SlotId.PICO_BREATH]
+        val polar = sensorStates[SlotId.POLAR]
+        val est = lastLiveEstimates
+        val curMode = mode.name
+        val elSec = currentElapsedSec()
+        val ecgCount = synchronized(lock) { ecgSamples.size }
+
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val root = org.json.JSONObject().apply {
+                    put("mode", curMode)
+                    put("elapsedSec", Math.round(elSec * 10.0) / 10.0)
+                    put("wave", org.json.JSONArray(wave.map { Math.round(it * 10.0) / 10.0 }))
+                    put("breath", org.json.JSONObject().apply {
+                        put("connected", pico?.connected == true)
+                        put("brpm", pico?.latestBrpm ?: org.json.JSONObject.NULL)
+                        put("in_s", pico?.latestInhaleSec ?: org.json.JSONObject.NULL)
+                        put("p_in", pico?.latestPauseInSec ?: org.json.JSONObject.NULL)
+                        put("ex_s", pico?.latestExhaleSec ?: org.json.JSONObject.NULL)
+                        put("p_out", pico?.latestPauseOutSec ?: org.json.JSONObject.NULL)
+                    })
+                    put("polar", org.json.JSONObject().apply {
+                        put("connected", polar?.connected == true)
+                        put("bpm", polar?.latestBpm ?: org.json.JSONObject.NULL)
+                        put("rr_ms", polar?.latestRrMs ?: org.json.JSONObject.NULL)
+                        put("ecgStreaming", polar?.ecgStreaming == true)
+                        put("ecgCount", ecgCount)
+                        put("rsaPeakBrpm", est.rsaPeakBrpm?.let { Math.round(it * 10.0) / 10.0 } ?: org.json.JSONObject.NULL)
+                        put("zeroCrossBrpm", est.zeroCrossBrpm?.let { Math.round(it * 10.0) / 10.0 } ?: org.json.JSONObject.NULL)
+                        put("autoCorrBrpm", est.autoCorrBrpm?.let { Math.round(it * 10.0) / 10.0 } ?: org.json.JSONObject.NULL)
+                    })
+                    val arr = org.json.JSONArray()
+                    val startIdx = maxOf(0, seriesCopy.size - 90)
+                    for (i in startIdx until seriesCopy.size) {
+                        val pt = seriesCopy[i]
+                        arr.put(org.json.JSONObject().apply {
+                            put("p", pt.pico ?: org.json.JSONObject.NULL)
+                            put("r", pt.rsaPeak?.let { Math.round(it * 10.0) / 10.0 } ?: org.json.JSONObject.NULL)
+                            put("z", pt.zeroCross?.let { Math.round(it * 10.0) / 10.0 } ?: org.json.JSONObject.NULL)
+                            put("a", pt.autoCorr?.let { Math.round(it * 10.0) / 10.0 } ?: org.json.JSONObject.NULL)
+                        })
+                    }
+                    put("series", arr)
+                }
+                val conn = (java.net.URL("https://hr-pulse-lab.pages.dev/api/live").openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 2500
+                    readTimeout = 2500
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                conn.outputStream.use { it.write(root.toString().toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+                conn.disconnect()
+            } catch (_: Exception) {
+                // Silent if offline — never interrupt BLE recording
+            } finally {
+                livePushInFlight = false
+            }
+        }
     }
 
     private fun formatNotifText(): String {

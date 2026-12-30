@@ -44,6 +44,7 @@ class BleSensorClient(
     private var supportsEcg = false
     private var ecgStreaming = false
     private var wantEcg = false
+    private var ecgStartStage = 0 // 0=idle, 1=enabling PMD_CONTROL indicate, 2=enabling PMD_DATA notify, 3=sending start cmd
     private var manualDisconnect = false
     private var reconnectAttempt = 0
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -65,6 +66,7 @@ class BleSensorClient(
         manualDisconnect = true
         ecgStreaming = false
         wantEcg = false
+        ecgStartStage = 0
         mainHandler.removeCallbacksAndMessages(null)
         try {
             gatt?.disconnect()
@@ -81,20 +83,14 @@ class BleSensorClient(
         val data = pmdData ?: return
 
         if (enable) {
-            enableNotify(g, ctrl)
-            mainHandler.postDelayed({
-                enableNotify(g, data)
-                mainHandler.postDelayed({
-                    val startCmd = byteArrayOf(
-                        0x02, 0x00, 0x00, 0x01, 0x82.toByte(), 0x00,
-                        0x01, 0x01, 0x0E, 0x00
-                    )
-                    writeChar(g, ctrl, startCmd)
-                    ecgStreaming = true
-                    onState(slot, "Streaming HR + ECG", true, batteryPct, supportsEcg, ecgStreaming)
-                }, 250)
-            }, 250)
+            // Polar H10 PMD Control (fb005c81) requires INDICATE, and PMD Data (fb005c82)
+            // requires NOTIFY. Chain them strictly via onDescriptorWrite so Android never
+            // drops a write while the previous GATT operation is still in flight.
+            ecgStartStage = 1
+            onState(slot, "Starting ECG…", true, batteryPct, supportsEcg, ecgStreaming)
+            enableCccd(g, ctrl, indicate = true)
         } else {
+            ecgStartStage = 0
             val stopCmd = byteArrayOf(0x03, 0x00)
             writeChar(g, ctrl, stopCmd)
             ecgStreaming = false
@@ -103,13 +99,22 @@ class BleSensorClient(
     }
 
     private fun enableNotify(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+        enableCccd(g, ch, indicate = false)
+    }
+
+    private fun enableCccd(g: BluetoothGatt, ch: BluetoothGattCharacteristic, indicate: Boolean) {
         g.setCharacteristicNotification(ch, true)
         val desc = ch.getDescriptor(CCCD) ?: return
+        val value = if (indicate) {
+            BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+        } else {
+            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            g.writeDescriptor(desc, value)
         } else {
             @Suppress("DEPRECATION")
-            desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            desc.value = value
             @Suppress("DEPRECATION")
             g.writeDescriptor(desc)
         }
@@ -134,6 +139,7 @@ class BleSensorClient(
                 mainHandler.postDelayed({ g.discoverServices() }, 350)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 ecgStreaming = false
+                ecgStartStage = 0
                 if (manualDisconnect) {
                     onState(slot, "Disconnected", false, null, false, false)
                     return
@@ -212,6 +218,35 @@ class BleSensorClient(
             @Suppress("DEPRECATION")
             val data = ch.value ?: return
             handleBytes(ch.uuid, data)
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            val chUuid = descriptor.characteristic?.uuid ?: return
+            if (chUuid == POLAR_PMD_CONTROL && ecgStartStage == 1) {
+                val data = pmdData
+                if (status == BluetoothGatt.GATT_SUCCESS && data != null) {
+                    ecgStartStage = 2
+                    enableCccd(g, data, indicate = false)
+                } else {
+                    ecgStartStage = 0
+                    onState(slot, "ECG ctrl failed ($status)", true, batteryPct, supportsEcg, false)
+                }
+            } else if (chUuid == POLAR_PMD_DATA && ecgStartStage == 2) {
+                val ctrl = pmdControl
+                if (status == BluetoothGatt.GATT_SUCCESS && ctrl != null) {
+                    ecgStartStage = 3
+                    val startCmd = byteArrayOf(
+                        0x02, 0x00, 0x00, 0x01, 0x82.toByte(), 0x00,
+                        0x01, 0x01, 0x0E, 0x00
+                    )
+                    writeChar(g, ctrl, startCmd)
+                    ecgStreaming = true
+                    onState(slot, "Streaming HR + ECG", true, batteryPct, supportsEcg, ecgStreaming)
+                } else {
+                    ecgStartStage = 0
+                    onState(slot, "ECG data failed ($status)", true, batteryPct, supportsEcg, false)
+                }
+            }
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {

@@ -83,6 +83,11 @@ data class RecorderSnapshot(
     val recordPicoRawEnabled: Boolean = true,
     val ecgSampleCount: Int = 0,
     val picoRawSampleCount: Int = 0,
+    val relativeWave: List<Double> = emptyList(),
+    val brpmSeries: List<BreathChartView.BrpmPoint> = emptyList(),
+    val rsaPeakBrpm: Double? = null,
+    val zeroCrossBrpm: Double? = null,
+    val autoCorrBrpm: Double? = null,
     val sensors: Map<SlotId, SensorUiState> = SlotId.entries.associateWith { SensorUiState(it) },
     val statusMessage: String = "Connect sensors, then tap Start Recording"
 )
