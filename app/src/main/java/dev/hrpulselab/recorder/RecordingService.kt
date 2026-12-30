@@ -451,6 +451,14 @@ class RecordingService : Service() {
                         put("rsaPeakBrpm", est.rsaPeakBrpm?.let { Math.round(it * 10.0) / 10.0 } ?: org.json.JSONObject.NULL)
                         put("zeroCrossBrpm", est.zeroCrossBrpm?.let { Math.round(it * 10.0) / 10.0 } ?: org.json.JSONObject.NULL)
                         put("autoCorrBrpm", est.autoCorrBrpm?.let { Math.round(it * 10.0) / 10.0 } ?: org.json.JSONObject.NULL)
+                        val rrArr = org.json.JSONArray()
+                        for ((ts, rr) in breathEstimator.getRrHistory()) {
+                            rrArr.put(org.json.JSONArray().apply {
+                                put(ts)
+                                put(Math.round(rr * 10.0) / 10.0)
+                            })
+                        }
+                        put("rrHistory", rrArr)
                     })
                     val arr = org.json.JSONArray()
                     val startIdx = maxOf(0, seriesCopy.size - 90)

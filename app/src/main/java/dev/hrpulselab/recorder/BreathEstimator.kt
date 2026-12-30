@@ -68,6 +68,14 @@ class BreathEstimator {
         relWave.toList()
     }
 
+    fun getRrHistory(nowWallMs: Long = System.currentTimeMillis()): List<Pair<Long, Double>> = synchronized(lock) {
+        val cutoff = nowWallMs - 45_000L
+        while (rrHistory.isNotEmpty() && rrHistory.first().first < cutoff) {
+            rrHistory.removeFirst()
+        }
+        rrHistory.toList()
+    }
+
     fun onRrIntervals(rrs: List<Double>, nowWallMs: Long) = synchronized(lock) {
         if (rrs.isEmpty()) return@synchronized
         var t = nowWallMs
